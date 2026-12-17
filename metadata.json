@@ -1,0 +1,6 @@
+{
+  "name": "FamilyGuard",
+  "description": "Parental control and family device safety companion with screen time analytics, location sharing, media sharing, and transparent permission management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,460 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStr(val, min, max) {
+      return val is string && val.size() >= min && val.size() <= max;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isLinkedParentForChild(childId, parentId) {
+      return exists(/databases/$(database)/documents/children/$(childId)) &&
+             get(/databases/$(database)/documents/children/$(childId)).data.parentId == parentId;
+    }
+
+    function isValidPairingAuth(code, parentId) {
+      return exists(/databases/$(database)/documents/pairingRequests/$(code)) &&
+             get(/databases/$(database)/documents/pairingRequests/$(code)).data.parentId == parentId &&
+             get(/databases/$(database)/documents/pairingRequests/$(code)).data.status in ['PENDING', 'APPROVED'];
+    }
+
+    // --- ENTITY VALIDATORS ---
+    function isValidUser(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.role in ['PARENT', 'CHILD'] &&
+             isStr(data.displayName, 1, 80) &&
+             isStr(data.email, 0, 160) &&
+             (!('familyName' in data) || isStr(data.familyName, 0, 80)) &&
+             (!('linkedParentId' in data) || isValidId(data.linkedParentId)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidParent(data) {
+      return data.parentId is string && data.parentId == request.auth.uid &&
+             isStr(data.displayName, 1, 80) &&
+             isStr(data.email, 0, 160) &&
+             isStr(data.familyName, 1, 80) &&
+             data.linkedChildIds is list && data.linkedChildIds.size() <= 20 &&
+             (data.linkedChildIds.size() == 0 || data.linkedChildIds[0] is string) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPairingRequest(data) {
+      return isStr(data.code, 6, 16) && data.code.matches('^[A-Z0-9\\-]+$') &&
+             isValidId(data.parentId) &&
+             isStr(data.parentName, 1, 80) &&
+             isStr(data.familyName, 1, 80) &&
+             data.status in ['PENDING', 'APPROVED', 'CANCELLED', 'EXPIRED'] &&
+             (!('childId' in data) || isValidId(data.childId)) &&
+             (!('childDeviceName' in data) || isStr(data.childDeviceName, 1, 100)) &&
+             data.expiresAtMillis is int && data.expiresAtMillis > 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChild(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             isStr(data.pairingCode, 6, 16) &&
+             isStr(data.childName, 1, 80) &&
+             isStr(data.deviceName, 1, 100) &&
+             isStr(data.deviceModel, 1, 100) &&
+             isStr(data.androidVersion, 1, 40) &&
+             data.connectionStatus in ['CONNECTED', 'DISCONNECT_REQUESTED', 'DISCONNECTED'] &&
+             data.locationSharingEnabled is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSharedFile(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             isStr(data.fileName, 1, 200) &&
+             isStr(data.mimeType, 1, 120) &&
+             data.category in ['PHOTO', 'VIDEO', 'DOCUMENT'] &&
+             data.sizeBytes is int && data.sizeBytes >= 0 &&
+             data.storageBackend in ['METADATA_ONLY', 'FIREBASE_STORAGE_READY'] &&
+             isValidTimestamp(data.sharedAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSharedContact(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             isStr(data.displayName, 1, 120) &&
+             isStr(data.phoneNumber, 0, 40) &&
+             (!('email' in data) || isStr(data.email, 0, 160)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLocationUpdate(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             (data.latitude is float || data.latitude is int) &&
+             data.latitude >= -90 && data.latitude <= 90 &&
+             (data.longitude is float || data.longitude is int) &&
+             data.longitude >= -180 && data.longitude <= 180 &&
+             (data.accuracyMeters is float || data.accuracyMeters is int) &&
+             data.accuracyMeters >= 0 &&
+             isStr(data.providerName, 1, 40) &&
+             (!('addressLabel' in data) || isStr(data.addressLabel, 0, 200)) &&
+             data.sharingActive is bool &&
+             isValidTimestamp(data.recordedAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDeviceStatus(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             isStr(data.deviceModel, 1, 100) &&
+             isStr(data.manufacturer, 1, 80) &&
+             isStr(data.androidVersion, 1, 40) &&
+             data.sdkInt is int && data.sdkInt >= 1 && data.sdkInt <= 100 &&
+             data.batteryPercent is int && data.batteryPercent >= 0 && data.batteryPercent <= 100 &&
+             data.charging is bool &&
+             data.online is bool &&
+             data.lastSyncEpochMs is int && data.lastSyncEpochMs >= 0 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAppUsage(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             data.periodType in ['DAILY', 'WEEKLY', 'MONTHLY'] &&
+             isStr(data.packageName, 1, 200) &&
+             isStr(data.appLabel, 1, 120) &&
+             data.foregroundTimeMs is int && data.foregroundTimeMs >= 0 &&
+             data.totalScreenTimeMs is int && data.totalScreenTimeMs >= 0 &&
+             isStr(data.dateKey, 4, 24) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPermissionsDoc(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             data.cameraGranted is bool &&
+             data.microphoneGranted is bool &&
+             data.locationGranted is bool &&
+             data.contactsGranted is bool &&
+             data.notificationsGranted is bool &&
+             isStr(data.selectedMediaMode, 1, 40) &&
+             data.usageAccessGranted is bool &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidActivityLog(data) {
+      return isValidId(data.childId) &&
+             isValidId(data.parentId) &&
+             isValidId(data.actorUid) &&
+             data.actorRole in ['PARENT', 'CHILD'] &&
+             data.eventType in [
+               'DEVICE_CONNECTED', 'PERMISSION_APPROVED', 'PERMISSION_REVOKED',
+               'FILE_SHARED', 'FILE_REMOVED', 'CONTACT_SHARED', 'CONTACT_REVOKED',
+               'LOCATION_SHARED', 'LOCATION_PAUSED', 'DISCONNECT_REQUESTED', 'DEVICE_DISCONNECTED'
+             ] &&
+             isStr(data.title, 1, 120) &&
+             isStr(data.details, 0, 300) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- 1. USERS ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
+                       incoming().keys().hasAll(['userId', 'role', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'role', 'displayName', 'email', 'familyName', 'linkedParentId', 'createdAt', 'updatedAt']) &&
+                       isValidUser(incoming());
+      allow update: if isSignedIn() && isValidId(userId) && request.auth.uid == userId &&
+                       isValidUser(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'email', 'familyName', 'linkedParentId', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // --- 2. PARENTS ---
+    match /parents/{parentId} {
+      allow get: if isSignedIn() && isValidId(parentId) && request.auth.uid == parentId;
+      allow list: if isSignedIn() && resource.data.parentId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(parentId) && request.auth.uid == parentId &&
+                       incoming().keys().hasAll(['parentId', 'displayName', 'email', 'familyName', 'linkedChildIds', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['parentId', 'displayName', 'email', 'familyName', 'linkedChildIds', 'createdAt', 'updatedAt']) &&
+                       isValidParent(incoming());
+      allow update: if isSignedIn() && isValidId(parentId) && request.auth.uid == parentId &&
+                       isValidParent(incoming()) &&
+                       incoming().parentId == existing().parentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'familyName', 'linkedChildIds', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(parentId) && request.auth.uid == parentId;
+    }
+
+    // --- 3. PAIRING REQUESTS ---
+    match /pairingRequests/{code} {
+      allow get: if isSignedIn() && isValidId(code);
+      allow list: if isSignedIn() && resource.data.parentId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(code) &&
+                       incoming().parentId == request.auth.uid &&
+                       incoming().code == code &&
+                       incoming().status == 'PENDING' &&
+                       incoming().keys().hasAll(['code', 'parentId', 'parentName', 'familyName', 'status', 'expiresAtMillis', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['code', 'parentId', 'parentName', 'familyName', 'status', 'expiresAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidPairingRequest(incoming());
+      allow update: if isSignedIn() && isValidId(code) &&
+                       isValidPairingRequest(incoming()) &&
+                       incoming().parentId == existing().parentId &&
+                       incoming().code == existing().code &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().parentId == request.auth.uid &&
+                          incoming().status in ['CANCELLED', 'EXPIRED'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+                         (existing().status == 'PENDING' &&
+                          incoming().status == 'APPROVED' &&
+                          incoming().childId == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'childId', 'childDeviceName', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(code) && existing().parentId == request.auth.uid;
+    }
+
+    // --- 4. CHILDREN ---
+    match /children/{childId} {
+      allow get: if isSignedIn() && isValidId(childId) &&
+                    (request.auth.uid == childId || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.parentId == request.auth.uid || resource.data.childId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(childId) &&
+                       request.auth.uid == childId &&
+                       incoming().childId == childId &&
+                       incoming().connectionStatus == 'CONNECTED' &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'pairingCode', 'childName', 'deviceName', 'deviceModel', 'androidVersion', 'connectionStatus', 'locationSharingEnabled', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'pairingCode', 'childName', 'deviceName', 'deviceModel', 'androidVersion', 'connectionStatus', 'locationSharingEnabled', 'createdAt', 'updatedAt']) &&
+                       isValidChild(incoming()) &&
+                       isValidPairingAuth(incoming().pairingCode, incoming().parentId);
+      allow update: if isSignedIn() && isValidId(childId) &&
+                       isValidChild(incoming()) &&
+                       incoming().childId == existing().childId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (request.auth.uid == childId && (
+                           (incoming().parentId == existing().parentId &&
+                            incoming().pairingCode == existing().pairingCode &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['childName', 'deviceName', 'deviceModel', 'androidVersion', 'connectionStatus', 'locationSharingEnabled', 'updatedAt'])) ||
+                           (incoming().connectionStatus == 'CONNECTED' &&
+                            isValidPairingAuth(incoming().pairingCode, incoming().parentId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'pairingCode', 'childName', 'deviceName', 'deviceModel', 'androidVersion', 'connectionStatus', 'locationSharingEnabled', 'updatedAt']))
+                         )) ||
+                         (existing().parentId == request.auth.uid &&
+                          existing().connectionStatus == 'CONNECTED' &&
+                          incoming().connectionStatus == 'DISCONNECT_REQUESTED' &&
+                          incoming().parentId == existing().parentId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['connectionStatus', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(childId) &&
+                       (request.auth.uid == childId || existing().parentId == request.auth.uid);
+    }
+
+    // --- 5. SHARED FILES ---
+    match /sharedFiles/{fileId} {
+      allow get: if isSignedIn() && isValidId(fileId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(fileId) &&
+                       incoming().childId == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'fileName', 'mimeType', 'category', 'sizeBytes', 'storageBackend', 'sharedAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'fileName', 'mimeType', 'category', 'sizeBytes', 'storageBackend', 'sharedAt', 'updatedAt']) &&
+                       isValidSharedFile(incoming()) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(fileId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 6. SHARED CONTACTS ---
+    match /sharedContacts/{contactId} {
+      allow get: if isSignedIn() && isValidId(contactId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(contactId) &&
+                       incoming().childId == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'displayName', 'phoneNumber', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'displayName', 'phoneNumber', 'email', 'createdAt', 'updatedAt']) &&
+                       isValidSharedContact(incoming()) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(contactId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 7. LOCATION UPDATES ---
+    match /locationUpdates/{updateId} {
+      allow get: if isSignedIn() && isValidId(updateId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(updateId) &&
+                       incoming().childId == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'latitude', 'longitude', 'accuracyMeters', 'providerName', 'sharingActive', 'recordedAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'latitude', 'longitude', 'accuracyMeters', 'providerName', 'addressLabel', 'sharingActive', 'recordedAt', 'updatedAt']) &&
+                       isValidLocationUpdate(incoming()) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId);
+      allow update: if isSignedIn() && isValidId(updateId) &&
+                       existing().childId == request.auth.uid &&
+                       isValidLocationUpdate(incoming()) &&
+                       incoming().childId == existing().childId &&
+                       incoming().parentId == existing().parentId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['latitude', 'longitude', 'accuracyMeters', 'providerName', 'addressLabel', 'sharingActive', 'recordedAt', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(updateId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 8. DEVICE STATUS ---
+    match /deviceStatus/{childId} {
+      allow get: if isSignedIn() && isValidId(childId) &&
+                    (request.auth.uid == childId || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(childId) &&
+                       request.auth.uid == childId &&
+                       incoming().childId == childId &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'deviceModel', 'manufacturer', 'androidVersion', 'sdkInt', 'batteryPercent', 'charging', 'online', 'lastSyncEpochMs', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'deviceModel', 'manufacturer', 'androidVersion', 'sdkInt', 'batteryPercent', 'charging', 'online', 'lastSyncEpochMs', 'updatedAt']) &&
+                       isValidDeviceStatus(incoming()) &&
+                       isLinkedParentForChild(childId, incoming().parentId);
+      allow update: if isSignedIn() && isValidId(childId) &&
+                       request.auth.uid == childId &&
+                       isValidDeviceStatus(incoming()) &&
+                       incoming().childId == existing().childId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'deviceModel', 'manufacturer', 'androidVersion', 'sdkInt', 'batteryPercent', 'charging', 'online', 'lastSyncEpochMs', 'updatedAt']) &&
+                       isLinkedParentForChild(childId, incoming().parentId);
+      allow delete: if isSignedIn() && isValidId(childId) &&
+                       (request.auth.uid == childId || existing().parentId == request.auth.uid);
+    }
+
+    // --- 9. APP USAGE ---
+    match /appUsage/{usageId} {
+      allow get: if isSignedIn() && isValidId(usageId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(usageId) &&
+                       incoming().childId == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'periodType', 'packageName', 'appLabel', 'foregroundTimeMs', 'totalScreenTimeMs', 'dateKey', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'periodType', 'packageName', 'appLabel', 'foregroundTimeMs', 'totalScreenTimeMs', 'dateKey', 'updatedAt']) &&
+                       isValidAppUsage(incoming()) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId);
+      allow update: if isSignedIn() && isValidId(usageId) &&
+                       existing().childId == request.auth.uid &&
+                       isValidAppUsage(incoming()) &&
+                       incoming().childId == existing().childId &&
+                       incoming().parentId == existing().parentId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['periodType', 'packageName', 'appLabel', 'foregroundTimeMs', 'totalScreenTimeMs', 'dateKey', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(usageId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 10. PERMISSIONS ---
+    match /permissions/{childId} {
+      allow get: if isSignedIn() && isValidId(childId) &&
+                    (request.auth.uid == childId || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(childId) &&
+                       request.auth.uid == childId &&
+                       incoming().childId == childId &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'cameraGranted', 'microphoneGranted', 'locationGranted', 'contactsGranted', 'notificationsGranted', 'selectedMediaMode', 'usageAccessGranted', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'cameraGranted', 'microphoneGranted', 'locationGranted', 'contactsGranted', 'notificationsGranted', 'selectedMediaMode', 'usageAccessGranted', 'updatedAt']) &&
+                       isValidPermissionsDoc(incoming()) &&
+                       isLinkedParentForChild(childId, incoming().parentId);
+      allow update: if isSignedIn() && isValidId(childId) &&
+                       request.auth.uid == childId &&
+                       isValidPermissionsDoc(incoming()) &&
+                       incoming().childId == existing().childId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'cameraGranted', 'microphoneGranted', 'locationGranted', 'contactsGranted', 'notificationsGranted', 'selectedMediaMode', 'usageAccessGranted', 'updatedAt']) &&
+                       isLinkedParentForChild(childId, incoming().parentId);
+      allow delete: if isSignedIn() && isValidId(childId) &&
+                       (request.auth.uid == childId || existing().parentId == request.auth.uid);
+    }
+
+    // --- 11. ACTIVITY LOGS ---
+    match /activityLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(logId) &&
+                       incoming().actorUid == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'actorUid', 'actorRole', 'eventType', 'title', 'details', 'createdAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'actorUid', 'actorRole', 'eventType', 'title', 'details', 'createdAt']) &&
+                       isValidActivityLog(incoming()) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId) &&
+                       (
+                         (incoming().actorRole == 'CHILD' && incoming().childId == request.auth.uid) ||
+                         (incoming().actorRole == 'PARENT' && incoming().parentId == request.auth.uid)
+                       );
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(logId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 12. SOS ALERTS ---
+    match /sosAlerts/{alertId} {
+      allow get: if isSignedIn() && isValidId(alertId) &&
+                    (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (resource.data.childId == request.auth.uid || resource.data.parentId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(alertId) &&
+                       incoming().childId == request.auth.uid &&
+                       incoming().keys().hasAll(['childId', 'parentId', 'childName', 'message', 'createdAt']) &&
+                       incoming().keys().hasOnly(['childId', 'parentId', 'childName', 'message', 'latitude', 'longitude', 'createdAt']) &&
+                       isLinkedParentForChild(incoming().childId, incoming().parentId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(alertId) &&
+                       (existing().childId == request.auth.uid || existing().parentId == request.auth.uid);
+    }
+
+    // --- 13. FAMILY RULES ---
+    match /familyRules/{ruleId} {
+      allow get: if isSignedIn() && isValidId(ruleId) &&
+                    (existing().parentId == request.auth.uid || isLinkedParentForChild(existing().parentId, request.auth.uid));
+      allow list: if isSignedIn() &&
+                     (resource.data.parentId == request.auth.uid || isLinkedParentForChild(resource.data.parentId, request.auth.uid));
+      allow create, update: if isSignedIn() && isValidId(ruleId) &&
+                               incoming().parentId == request.auth.uid &&
+                               incoming().keys().hasAll(['parentId', 'dailyLimitMinutes', 'curfewHour', 'curfewMinute', 'curfewEnabled', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['parentId', 'dailyLimitMinutes', 'curfewHour', 'curfewMinute', 'curfewEnabled', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(ruleId) && existing().parentId == request.auth.uid;
+    }
+  }
+}
+
